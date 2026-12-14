@@ -4,6 +4,9 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
+const { buildSync } = createRequire(require.resolve('vite'))('esbuild');
+const builder = buildSync({ entryPoints: ['src/utils/probeBuilder.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+const { compileWorkflowMethod } = await import(`data:text/javascript;base64,${Buffer.from(builder.outputFiles[0].text).toString('base64')}`);
 const module = { exports: {} };
 vm.runInNewContext(ts.transpile(fs.readFileSync('src/utils/attributeFilters.ts', 'utf8'), { module: ts.ModuleKind.CommonJS }), { exports: module.exports, module });
 const {parseAttributeFilter: parse, buildAttributeFilter: build} = module.exports;
@@ -37,17 +40,18 @@ const fixture = {
 const source=fs.readFileSync('src/pages/DesignWorkflow.tsx','utf8');
 const loopStart=source.indexOf('        for (const [name, config] of Object.entries(builtinData))');
 const loopEnd=source.indexOf('        setBuiltinProbeTypes(builtinTypes);',loopStart);
-const snakeStart=source.indexOf('  const getSnakeCaseAttrName =');
-const snakeEnd=source.indexOf('\n  };',snakeStart)+6;
-const snake=vm.runInNewContext(ts.transpile(source.slice(snakeStart,snakeEnd)+'\ngetSnakeCaseAttrName'));
 const exportStart=source.indexOf('    // 1. Filters',source.indexOf('const generateTaskConfig'));
 const exportEnd=source.indexOf('    // 2.',exportStart);
 function roundtrip(data) {
- const ctx={samplingStep,builtinData:data,builtinTypes:[],YAML:require('yaml'),getSnakeCaseAttrName:snake,parseAttributeFilter:parse,extractParametersFromYaml:()=>({}),console};
+ const ctx={samplingStep,builtinData:data,builtinTypes:[],YAML:require('yaml'),parseAttributeFilter:parse,extractParametersFromYaml:()=>({}),console};
  vm.runInNewContext(ts.transpile(source.slice(loopStart,loopEnd),{target:ts.ScriptTarget.ES2020}),ctx);
+ assert.equal(ctx.builtinTypes.length, Object.keys(data).length);
  for(const type of ctx.builtinTypes) {
+  const method = compileWorkflowMethod(ctx.YAML.parse(type.yamlContent), type.probes,
+   { ...type.targetConfig, length: type.targetLength, step: type.step },
+   { name: type.name, description: type.description }, type.barcodeConfig);
   const output={};
-  vm.runInNewContext(ts.transpile(source.slice(exportStart,exportEnd),{target:ts.ScriptTarget.ES2020}),{enableBasicFilter:true,selectedCustomType:type,post_process:output,getSnakeCaseAttrName:snake,buildAttributeFilter:build});
+  vm.runInNewContext(ts.transpile(source.slice(exportStart,exportEnd),{target:ts.ScriptTarget.ES2020}),{enableBasicFilter:true,selectedCustomType:type,post_process:output,method,structuredClone});
   assert.deepEqual(plain(output.filters||{}),plain(data[type.name].post_process?.filters||{}),type.name+' filter roundtrip');
  }
 }

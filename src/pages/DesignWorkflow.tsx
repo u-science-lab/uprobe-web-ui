@@ -67,6 +67,8 @@ import Papa from 'papaparse';
 import useDesignStore from '../store/designStore';
 import ApiService from '../api';
 import { CustomProbeType, WorkflowFilter, extractParametersFromYaml } from '../types';
+import ProbeSetOptimization from '../components/ProbeSetOptimization';
+import { getOptimizerOptions, parseOptimizerConfig, serializeOptimizerConfig, validateOptimizerConfig, type OptimizerConfig } from '../utils/optimizerConfig';
 import SequenceFilters from '../components/SequenceFilters';
 import AttributeChips from '../components/AttributeChips';
 
@@ -201,6 +203,8 @@ const DesignWorkflow: React.FC = () => {
   const [enableAvoidOtp, setEnableAvoidOtp] = useDraftState("workflow.enableAvoidOtp", false);
   const [enableEqualSpace, setEnableEqualSpace] = useDraftState("workflow.enableEqualSpace", false);
   const [enableRemoveOverlap, setEnableRemoveOverlap] = useDraftState("workflow.enableRemoveOverlap", false);
+  const [optimizers, setOptimizers] = useDraftState('workflow.optimizers', parseOptimizerConfig());
+  const [pendingSwitch, setPendingSwitch] = useState<OptimizerConfig | null>(null);
   const [enableSorting, setEnableSorting] = useDraftState("workflow.enableSorting", true);
   
   // avoid_otp configuration interface
@@ -535,6 +539,7 @@ const DesignWorkflow: React.FC = () => {
           const source = typedConfig.extracts?.target_region?.source || 'exon';
           
           const targetConfig: any = {
+            ...typedConfig.extracts?.target_region,
             source: source,
             sequence: '',
             length: targetLength,
@@ -575,7 +580,7 @@ const DesignWorkflow: React.FC = () => {
 
           for (const [attrKey, attrVal] of Object.entries(attributes)) {
             const typedAttrVal = attrVal as any;
-            const target = typedAttrVal.target;
+            const target = typedAttrVal.target || '';
             const attrType = typedAttrVal.type;
             const uiAttrName = typeToNameMapping[attrType] || attrType;
             sortFieldAliases[attrKey] = {
@@ -592,25 +597,15 @@ const DesignWorkflow: React.FC = () => {
             delete attrObj.target;
             delete attrObj.type;
 
-            if (target === 'target_region') {
-              targetConfig.attributes[uiAttrName] = attrObj;
-            } else if (target.includes('.')) {
-              // Part attribute (e.g. mRNA.part1)
-              const [probeName, partName] = target.split('.');
-              if (probes[probeName] && probes[probeName].parts && probes[probeName].parts[partName]) {
-                if (!probes[probeName].parts[partName].attributes) {
-                  probes[probeName].parts[partName].attributes = {};
-                }
-                probes[probeName].parts[partName].attributes[uiAttrName] = attrObj;
-              }
-            } else {
-              // Probe attribute (e.g. pad_probe)
-              if (probes[target]) {
-                if (!probes[target].attributes) {
-                  probes[target].attributes = {};
-                }
-                probes[target].attributes[uiAttrName] = attrObj;
-              }
+            const path = target.replace(/:/g, '.').split('.');
+            const scope = target === 'target_region' ? targetConfig :
+              path.slice(1).reduce((node: any, key: string) => node?.parts?.[key], probes[path[0]]);
+            if (scope) {
+              scope.attributes ||= {};
+              // Distinct numeric properties can share a type on the same sequence.
+              const key = scope.attributes[uiAttrName] && scope.attributes[uiAttrName].originalName !== attrKey
+                ? attrKey : uiAttrName;
+              scope.attributes[key] = key === uiAttrName ? attrObj : { ...attrObj, originalType: attrType };
             }
           }
 
@@ -639,17 +634,7 @@ const DesignWorkflow: React.FC = () => {
           
           barcodeCount = extractParametersFromYaml(YAML.stringify(typedConfig))?.barcodeCount || barcodeSet.size;
 
-          // Generate dummy YAML content for submission compatibility
-          const yamlObj = {
-            name: name,
-            description: typedConfig.description,
-            barcodes: typedConfig.barcodes,
-            extracts: typedConfig.extracts,
-            probes: typedConfig.probes,
-            attributes: typedConfig.attributes,
-            post_process: typedConfig.post_process
-          };
-          const yamlContent = YAML.stringify(yamlObj);
+          const yamlContent = YAML.stringify({ ...typedConfig, name });
 
           const sortDefaults: SortOption[] = [];
           const seenSortFields = new Set<string>();
@@ -722,6 +707,8 @@ const DesignWorkflow: React.FC = () => {
     const parsed = YAML.parse(type.yamlContent);
     if (!parsed || typeof parsed !== 'object') throw new Error('Invalid probe template');
     const restored = type.type === 'builtin' ? type : { ...type, ...restoreTemplate(parsed), barcodeConfig: extractParametersFromYaml(type.yamlContent)?.barcodeConfig };
+    // A fresh template handoff can replace a previously loaded template with the same ID.
+    if (selectedCustomType?.id === restored.id) defaultsTemplate.current = undefined;
     if (selectedCustomType && selectedCustomType.id !== restored.id) setTargetList(clearEncodingValues(targetList));
     setSelectedCustomType(restored);
     setMinLength(restored.targetConfig?.length ?? restored.targetLength ?? 100);
@@ -1116,35 +1103,72 @@ const DesignWorkflow: React.FC = () => {
     if (typeof removeOverlap?.location_interval === 'number') {
       setOverlapThreshold(removeOverlap.location_interval);
     }
-  }, [selectedCustomType?.id]);
 
-  // when probe structure changes, update DNA-specific features
-  useEffect(() => {
-    if (defaultsTemplate.current === selectedCustomType?.id) return;
     defaultsTemplate.current = selectedCustomType?.id;
     setDraftTemplateId(selectedCustomType?.id);
-    const isDnaProbe = shouldEnableDnaFeatures();
-    if (isDnaProbe) {
-      // DNA probe: enable OTP and Equal Space by default
-      setEnableAvoidOtp(true);
-      setEnableEqualSpace(true);
-    } else {
-      // RNA probe: disable OTP and Equal Space
-      setEnableAvoidOtp(false);
-      setEnableEqualSpace(false);
+    const post = config?.post_process;
+    const initial = parseOptimizerConfig(post);
+    setOptimizers(initial);
+    const dna = shouldEnableDnaFeatures();
+    setEnableAvoidOtp(dna);
+    // Don't add implicit DNA spacing to a template that already chose homogeneity.
+    const explicitSpacing = post?.equal_space && post.equal_space.enabled !== false &&
+      Object.keys(post.equal_space).length > 0;
+    setEnableEqualSpace(dna && (!initial.homogeneity.enabled || !!explicitSpacing));
+  }, [selectedCustomType]);
+
+  // Discover options from the same compiled method used for submission.
+  const { method, compileError } = React.useMemo(() => {
+    try {
+      const method = selectedCustomType ? compileWorkflowMethod(
+        YAML.parse(selectedCustomType.yamlContent), selectedCustomType.probes || {},
+        { ...selectedCustomType.targetConfig, source: selectedCustomType.targetConfig?.source || 'exon', length: minLength, step },
+        { name: selectedCustomType.name, description: selectedCustomType.description }, selectedCustomType.barcodeConfig,
+      ) : null;
+      return { method, compileError: '' };
+    } catch (error) {
+      return { method: null, compileError: String(error) };
     }
-  }, [selectedCustomType?.id]);
+  }, [selectedCustomType, minLength, step]);
+
+  const hasOtp = enableAvoidOtp && Object.keys(avoidOtpConfig).length > 0;
+  const options = React.useMemo(() => getOptimizerOptions(method, targetList, species, hasOtp),
+    [method, targetList, species, hasOtp]);
+  const optimizerOptions = { ...options };
+  const [referenceCheck, setReferenceCheck] = useState(0);
+  const [reference, setReference] = useState<{ species: string; reason: string }>();
+  const needsReference = (referenceCheck > 0 || optimizers.isoform_coverage.enabled) && !optimizerOptions.isoformReason;
+  useEffect(() => {
+    if (!needsReference) return;
+    let cancelled = false;
+    ApiService.getGenomeFiles(species).then(({ files }) => {
+      const available = files.some(file => /\.(fa|fasta|fna)(\.gz)?$/i.test(file)) &&
+        files.some(file => /\.(gtf|gff)(\.gz)?$/i.test(file));
+      if (!cancelled) setReference({ species, reason: available ? '' : 'Reference FASTA and GTF files are required.' });
+    }).catch(() => {
+      if (!cancelled) setReference({ species, reason: 'Could not verify reference FASTA and GTF files.' });
+    });
+    return () => { cancelled = true; };
+  }, [species, needsReference, referenceCheck]);
+  if (needsReference) {
+    optimizerOptions.isoformReason = reference?.species === species ? reference.reason : 'Checking reference files…';
+  }
+  const optimizerErrors = validateOptimizerConfig(optimizers, optimizerOptions, enableEqualSpace);
+  const changeOptimizers = (next: OptimizerConfig) => {
+    if (enableEqualSpace && !optimizers.homogeneity.enabled && next.homogeneity.enabled) setPendingSwitch(next);
+    else setOptimizers(next);
+  };
 
   const getActiveSteps = () => {
     const errors = validateForm();
     const targetErrors = errors.filter(error => error.startsWith('please add at least') || error.startsWith('some target barcodes'));
-    const parameterErrors = errors.filter(error => !targetErrors.includes(error) && error !== 'please select species' && error !== 'please select probe structure');
+    const parameterErrors = errors.filter(error => !targetErrors.includes(error) && !optimizerErrors.includes(error) && error !== 'please select species' && error !== 'please select probe structure');
     return [
       { id: 'species', label: 'Species', summary: species || 'Select a genome', completed: !!species, optional: false },
       { id: 'probeType', label: 'Probe Type', summary: selectedCustomType?.name || probeType || 'Select a probe structure', completed: !!probeType, optional: false },
       ...(selectedCustomType ? [{ id: 'parameters', label: 'Probe Parameters', summary: parameterErrors.length ? 'Configuration needed' : `${formatTargetLength(minLength)} bp · step ${step}`, completed: !parameterErrors.length, optional: false }] : []),
       { id: 'geneMap', label: 'Targets', summary: `${targetList.filter(target => target.target.trim()).length} targets${targetErrors.length ? ' · incomplete' : ''}`, completed: !targetErrors.length, optional: false },
-      { id: 'postProcessing', label: 'Post Processing', summary: [enableBasicFilter && 'Filtering', enableAvoidOtp && 'Avoid OTP', enableEqualSpace && 'Equal spacing'].filter(Boolean).join(' · ') || 'Default', completed: true, optional: true },
+      { id: 'postProcessing', label: 'Post Processing', summary: [enableBasicFilter && 'Filtering', enableAvoidOtp && 'Avoid OTP', enableEqualSpace && 'Equal spacing'].filter(Boolean).join(' · ') || 'Default', completed: !optimizerErrors.length, optional: true },
       { id: 'taskName', label: 'Task Name', summary: taskName.trim() || 'Auto-generated', completed: true, optional: true }
     ];
   };
@@ -1388,7 +1412,8 @@ const DesignWorkflow: React.FC = () => {
       }
     }
     
-    return errors;
+    if (compileError) errors.push(compileError);
+    return [...errors, ...optimizerErrors];
   };
 
   const generateTaskConfig = () => {
@@ -1446,11 +1471,6 @@ const DesignWorkflow: React.FC = () => {
       }
     };
     
-    const method = selectedCustomType ? compileWorkflowMethod(
-      YAML.parse(selectedCustomType.yamlContent), selectedCustomType.probes || {},
-      { ...selectedCustomType.targetConfig, source: selectedCustomType.targetConfig?.source || 'exon', length: minLength, step },
-      { name: selectedCustomType.name, description: selectedCustomType.description }, selectedCustomType.barcodeConfig,
-    ) : null;
     if (method) {
       // Run-specific fields take precedence; method extension settings survive.
       const run = { ...config };
@@ -1465,7 +1485,7 @@ const DesignWorkflow: React.FC = () => {
     
     // 1. Filters
     if (enableBasicFilter && selectedCustomType) {
-      const filters = { ...method?.post_process?.filters, ...selectedCustomType.extraFilters };
+      const filters = structuredClone({ ...method?.post_process?.filters, ...selectedCustomType.extraFilters });
       for (const rule of Object.values(filters) as WorkflowFilter[]) {
         if (rule.type !== 'sequence_pattern') continue;
         rule.exclude_patterns = rule.exclude_patterns?.map(pattern => pattern.trim()).filter(Boolean);
@@ -1510,8 +1530,9 @@ const DesignWorkflow: React.FC = () => {
       }
     }
     
-    const { filters: _methodFilters, avoid_otp: _avoid, equal_space: _equal, remove_overlap: _overlap, sorts: _sorts, ...extensions } = method?.post_process || {};
-    config.post_process = { ...extensions, ...post_process };
+    const { filters: _methodFilters, avoid_otp: _avoid, equal_space: _equal, remove_overlap: _overlap, sorts: _sorts,
+      cross_hybridization: _cross, homogeneity: _homogeneity, isoform_coverage: _coverage, ...extensions } = method?.post_process || {};
+    config.post_process = { ...extensions, ...post_process, ...serializeOptimizerConfig(optimizers) };
 
     // Add report config
     const summaryConfig: any = {};
@@ -2312,6 +2333,10 @@ const DesignWorkflow: React.FC = () => {
                         <Switch
                           checked={enableEqualSpace}
                           onChange={(e) => {
+                            if (e.target.checked && optimizers.homogeneity.enabled) {
+                              setPendingSwitch({ ...optimizers, homogeneity: { ...optimizers.homogeneity, enabled: false } });
+                              return;
+                            }
                             setEnableEqualSpace(e.target.checked);
                             if (e.target.checked) {
                               initializeEqualSpaceConfig();
@@ -2653,6 +2678,30 @@ const DesignWorkflow: React.FC = () => {
                   </Stack>
                 </Paper>
               </Collapse>
+              <ProbeSetOptimization
+                value={optimizers}
+                options={optimizerOptions}
+                onChange={changeOptimizers}
+                onExpand={() => { if (!referenceCheck || reference?.reason) setReferenceCheck(n => n + 1); }}
+                errors={optimizerErrors}
+              />
+              <Dialog open={!!pendingSwitch} onClose={() => setPendingSwitch(null)}>
+                <DialogTitle>Switch to {pendingSwitch?.homogeneity.enabled ? 'Property Homogeneity' : 'Equal Spacing'}?</DialogTitle>
+                <DialogContent>
+                  Property Homogeneity and Equal Spacing cannot run together. Switching turns off
+                  {pendingSwitch?.homogeneity.enabled ? ' Equal Spacing' : ' Property Homogeneity'} and keeps its settings.
+                </DialogContent>
+                <DialogActions>
+                  <Button onClick={() => setPendingSwitch(null)}>Cancel</Button>
+                  <Button variant="contained" onClick={() => {
+                    if (!pendingSwitch) return;
+                    setOptimizers(pendingSwitch);
+                    setEnableEqualSpace(!pendingSwitch.homogeneity.enabled);
+                    if (!pendingSwitch.homogeneity.enabled) initializeEqualSpaceConfig();
+                    setPendingSwitch(null);
+                  }}>Switch</Button>
+                </DialogActions>
+              </Dialog>
               <Box sx={{ pt: 2, borderTop: '1px solid', borderColor: 'divider' }}>
                 <Typography variant="overline" color="text.secondary">Active configuration</Typography>
                 <Stack direction="row" flexWrap="wrap" gap={1} sx={{ mt: 0.5 }}>
@@ -2660,6 +2709,11 @@ const DesignWorkflow: React.FC = () => {
                   {enableBasicFilter && <Chip size="small" variant="outlined" label={`Sequence patterns: ${Object.values(selectedCustomType?.extraFilters || {}).filter(rule => rule.type === 'sequence_pattern').reduce((count, rule) => count + (rule.exclude_patterns || []).filter(Boolean).length, 0)}`} />}
                   <Chip size="small" variant="outlined" label={`Overlap removal: ${enableRemoveOverlap ? `${overlapThreshold} bp` : 'Off'}`} />
                   {enableSorting && sortOptions.filter(option => option.field).map((option, index) => <Chip key={option.field} size="small" color="primary" variant="outlined" label={`${index + 1}. ${option.field} ${option.order === 'asc' ? '↑' : '↓'}`} />)}
+                  {optimizers.cross_hybridization.enabled && <Chip size="small" variant="outlined" label="Cross-hybridization" />}
+                  {optimizers.homogeneity.enabled && <Chip size="small" variant="outlined" sx={{ maxWidth: '100%' }}
+                    label={`Homogeneity: ${Object.keys(optimizers.homogeneity.properties).join(', ')}`} />}
+                  {optimizers.isoform_coverage.enabled && <Chip size="small" variant="outlined"
+                    label={`Isoform coverage: ≥${optimizers.isoform_coverage.min_probes_per_isoform} probes/isoform`} />}
                   {!enableSorting && <Chip size="small" variant="outlined" label="Sorting: Off" />}
                   {shouldEnableDnaFeatures() && <Chip size="small" variant="outlined" label={`Off-target: ${enableAvoidOtp ? 'On' : 'Off'} · Spacing: ${enableEqualSpace ? 'On' : 'Off'}`} />}
                 </Stack>

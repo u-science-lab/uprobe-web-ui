@@ -3,6 +3,7 @@ import './probeInteraction.test';
 import { writeFileSync } from 'node:fs';
 import yaml from 'js-yaml';
 import { buildTargetExpression, buildBarcodeExpression, buildFixedSequence, buildProbeReferenceExpression, compileProtocol, normalizeProbes, parseTemplate, buildTemplate, reorderPart, renameProbe, removePart, removeProbe, renameTargetRegion, inferLength, validateProbes, collectAttributes, rebalanceLayout, updateNode, createPart, segmentForm, buildSegment } from '../src/utils/probeBuilder';
+import { parseOptimizerConfig, serializeOptimizerConfig, getOptimizerOptions, validateOptimizerConfig } from '../src/utils/optimizerConfig';
 import { restoreTemplate } from '../src/utils/probeConfig';
 import { validateTargetLayout } from '../src/utils/targetLayout';
 import type { ProbesConfig } from '../src/types';
@@ -151,6 +152,41 @@ check('deleted or renamed scopes leave no stale attributes or filters', () => {
   const replacement = { replacement: cases[0].simple };
   const cleaned = compileProtocol(compiled, { ...removed, ...replacement }, target, barcodes, { name: 'Removed' });
   assert.deepEqual(cleaned.attributes, {}); assert.deepEqual(cleaned.post_process.filters, {});
+});
+check('optimizer templates round-trip and disabled steps are omitted', () => {
+  assert.deepEqual(serializeOptimizerConfig(parseOptimizerConfig()), {});
+  const state = parseOptimizerConfig({
+    cross_hybridization: { allowed_interactions: [{ parts: ['a.arm', 'b.arm'], scope: 'pool' }] },
+    homogeneity: { properties: { custom: 1 }, Gene: { number_desired: 3 }, random_seed: 0 },
+    isoform_coverage: { min_probes_per_isoform: 2 },
+  });
+  assert.deepEqual(parseOptimizerConfig(yaml.load(yaml.dump(serializeOptimizerConfig(state)))), state);
+  for (const step of Object.values(state)) step.enabled = false;
+  assert.deepEqual(serializeOptimizerConfig(state), {});
+});
+check('derived numeric properties require both inputs and follow them in the protocol', () => {
+  const seed = { attributes: { delta: { type: 'difference', of: ['x', 'y'] } } };
+  const compile = (enabled: boolean) => compileWorkflowMethod(seed, cases[0],
+    { ...target, attributes: { length: { originalName: 'x' }, tm: { originalName: 'y', enabled } } }, { name: 'test' });
+  assert.deepEqual(Object.keys(compile(true).attributes), ['x', 'y', 'delta']);
+  assert.deepEqual(Object.keys(compile(false).attributes), ['x']);
+});
+check('optimizer references follow the compiled structure, attributes and targets', () => {
+  const probe = { template: '{arm}', parts: { arm: { expr: 'rc(target_region)' } } };
+  const method = compileWorkflowMethod({}, { a: probe, b: probe },
+    { ...target, attributes: { length: { originalName: 'custom' } } }, { name: 'test' });
+  const options = getOptimizerOptions(method, [{ target: ' Gene ' }], 'fixture', false);
+  const state = parseOptimizerConfig({
+    cross_hybridization: { oligos: ['b.arm'], allowed_interactions: [{ parts: ['a.arm', 'b.arm'], scope: 'unit' }] },
+    homogeneity: { properties: { custom: 1 }, Gene: { number_desired: 3 } },
+    isoform_coverage: { enabled: true },
+  });
+  assert.deepEqual(validateOptimizerConfig(state, options, false), []);
+  assert.match(validateOptimizerConfig(state, options, true).join(), /Equal Spacing/);
+  const changed = getOptimizerOptions({ ...method, attributes: {}, probes: { a: probe } }, [{ target: 'Other', sequence: 'ACGT' }], 'fixture', false);
+  const errors = validateOptimizerConfig(state, changed, false).join();
+  for (const message of ['oligos', 'interaction', 'custom', 'Gene', 'reference']) assert.ok(errors.includes(message));
+  assert.ok(getOptimizerOptions({ ...method, extracts: { target_region: { source: 'genome' } } }, [{ target: 'Gene' }], 'fixture', false).isoformReason);
 });
 console.log(`${checks} targeted checks passed.`);
 if (process.env.PROBE_BUILDER_OUTPUT) writeFileSync(process.env.PROBE_BUILDER_OUTPUT, JSON.stringify(cases.map((probes, index) => ({

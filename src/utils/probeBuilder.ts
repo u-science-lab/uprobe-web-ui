@@ -347,5 +347,14 @@ export function compileProtocol(seed: any, probes: ProbesConfig, target: TargetC
 export function compileWorkflowMethod(seed: any, probes: ProbesConfig, target: TargetConfig, metadata: { name: string; description?: string }, workflowBarcodes?: { count: number; default_length?: number; barcodes: Record<string, { name: string; length?: number }> }) {
   const definitions = workflowBarcodes && Object.fromEntries(Object.entries(workflowBarcodes.barcodes).map(([key, entry]) => [entry.name || key, { length: entry.length }]));
   const bars = workflowBarcodes ? { ...seed.barcodes, ...workflowBarcodes, barcodes: { ...seed.barcodes?.barcodes, ...definitions } } : seed.barcodes || seed.barcode_config || { count: 0, barcodes: {} };
-  return compileProtocol(seed, probes, target, { ...bars, barcodes: bars.barcodes || {} }, metadata);
+  const method = compileProtocol(seed, probes, target, { ...bars, barcodes: bars.barcodes || {} }, metadata);
+  // Derived properties have no sequence scope. Append them after their enabled inputs.
+  for (const [name, attr] of Object.entries<any>(seed.attributes || {})) {
+    if (attr?.type !== 'difference' || attr.enabled === false || !Array.isArray(attr.of) ||
+        attr.of.length !== 2 || !attr.of.every((key: string) => Object.prototype.hasOwnProperty.call(method.attributes, key))) continue;
+    method.attributes[name] = clone(attr);
+    const filter = seed.post_process?.filters?.[name];
+    if (filter) method.post_process.filters[name] = clone(filter);
+  }
+  return method;
 }
